@@ -15,6 +15,7 @@ import {
   SETTINGS,
 } from './config';
 import { albumRef, artistRef, isFromServer, playlist, track } from './mappers';
+import { createPlaylistReader } from './playlistReader';
 import { planPlaylistSync, type PlaylistLink } from './playlistSync';
 import type { Connect } from './providers';
 import { sameUser } from './account';
@@ -253,8 +254,15 @@ export const startPlaylistSync = async (
   const modifiedOf = async (nuclearId: string) =>
     (await api.Playlists.getIndex()).find((e) => e.id === nuclearId)
       ?.lastModifiedIso ?? '';
+  const readPlaylists = createPlaylistReader(
+    (id) => api.Playlists.getPlaylist(id),
+    (p) => ({
+      originServerId: originServerId(p),
+      hasServerTracks: p.items.some((i) => isFromServer(i.track)),
+    }),
+  );
 
-  let vanished = new Set<string>();
+  const vanished = new Set<string>();
   let previousIds = new Set(
     (await api.Playlists.getIndex()).map((entry) => entry.id),
   );
@@ -274,37 +282,29 @@ export const startPlaylistSync = async (
     const account = client.account;
     // All of them: one that is not ours must not look deleted.
     const serverLists = await client.getPlaylists();
+    const server = serverLists.map((p) => ({
+      id: p.id,
+      name: p.name,
+      changed: p.changed,
+      // Usernames are case-insensitive on Subsonic servers.
+      editable: !p.owner || sameUser(p.owner, client.username),
+    }));
+    let links = await loadLinks(account);
+    const beforeScan = lastSignature;
     const index = await api.Playlists.getIndex();
-    const nuclearLists = (
-      await Promise.all(index.map((e) => api.Playlists.getPlaylist(e.id)))
-    ).filter((p): p is Playlist => Boolean(p));
-    const nuclearById = new Map(nuclearLists.map((p) => [p.id, p]));
+    const { nuclear, read } = await readPlaylists(index, links, server);
+    // The listener schedules a fresh pass on changes. Leave any deletions
+    // observed during the scan for that pass, with its up-to-date index.
+    if (stopped || !syncOn || lastSignature !== beforeScan) {
+      return;
+    }
 
-    const toDelete = vanished;
-    vanished = new Set();
-    const actions = planPlaylistSync({
-      links: await loadLinks(account),
-      nuclear: nuclearLists.map((p) => ({
-        id: p.id,
-        name: p.name,
-        modified: p.lastModifiedIso,
-        originServerId: originServerId(p),
-        hasServerTracks: serverSongIds(p).length > 0,
-      })),
-      server: serverLists.map((p) => ({
-        id: p.id,
-        name: p.name,
-        changed: p.changed,
-        // Usernames are case-insensitive on Subsonic servers.
-        editable: !p.owner || sameUser(p.owner, client.username),
-      })),
-      vanished: toDelete,
-    });
+    const actions = planPlaylistSync({ links, nuclear, server, vanished });
+    vanished.clear();
     if (!actions.length) {
       return;
     }
 
-    let links = await loadLinks(account);
     const drop = (l: PlaylistLink) => {
       links = links.filter((x) => x.nuclearId !== l.nuclearId);
     };
@@ -321,8 +321,8 @@ export const startPlaylistSync = async (
     // The server's songs replace this server's songs in the Nuclear
     // playlist; songs from other sources stay, after them.
     const pull = async (nuclearId: string, serverId: string) => {
-      const local = nuclearById.get(nuclearId)!;
       const remote = await client.getPlaylist(serverId);
+      const local = await read(nuclearId);
       const others = local.items.filter((i) => !isFromServer(i.track));
       await api.Playlists.removeTracks(
         local.id,
@@ -353,7 +353,7 @@ export const startPlaylistSync = async (
             }
             break;
           case 'push': {
-            const local = nuclearById.get(action.link.nuclearId)!;
+            const local = await read(action.link.nuclearId);
             const remote = serverLists.find(
               (p) => p.id === action.link.serverId,
             );
@@ -374,7 +374,7 @@ export const startPlaylistSync = async (
             await pull(action.nuclearId, action.serverId);
             break;
           case 'createOnServer': {
-            const local = nuclearById.get(action.nuclearId)!;
+            const local = await read(action.nuclearId);
             const created = await client.createPlaylist(
               local.name,
               serverSongIds(local),

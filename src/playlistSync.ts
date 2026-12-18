@@ -15,7 +15,8 @@ export type NuclearSide = {
   modified: string;
   // A copy imported from this server earlier, by hand.
   originServerId?: string;
-  hasServerTracks: boolean;
+  // Only needed for unlinked playlists. Absent for index-only entries.
+  hasServerTracks?: boolean;
 };
 
 export type ServerSide = {
